@@ -1,0 +1,82 @@
+{
+  "n_tracts": 1464,
+  "n_trainable": 1454,
+  "target": "ds_res_systems_per_1000_hh",
+  "target_transform": "log1p (raw skew 5.26)",
+  "headline_metric": "Spearman rho under county-grouped CV",
+  "cv": "GroupKFold(5) by county FIPS; random KFold(5) reported for contrast",
+  "stage1": {
+    "features": [
+      "ghi",
+      "clearness_index",
+      "south_facing_frac",
+      "slope_mean_deg"
+    ],
+    "ridge": {
+      "county": {
+        "r2": -0.1203,
+        "spearman": 0.0167
+      },
+      "random": {
+        "r2": 0.0954,
+        "spearman": 0.3772
+      }
+    },
+    "xgboost": {
+      "county": {
+        "r2": -0.2216,
+        "spearman": 0.113
+      },
+      "random": {
+        "r2": 0.311,
+        "spearman": 0.5596
+      }
+    },
+    "selected": "none - statewide median used as the expectation",
+    "baseline_value": 3.155,
+    "why": "Neither fitted model shows county-CV skill, so scoring with one propagates noise. The ridge fit gave county median expectations spanning 2.20-14.75 and put three Eastern Shore counties at 100% HIGH priority on fractionally more sun. The median is the honest expectation under a uniform-resource hypothesis."
+  },
+  "stage2": {
+    "features": [
+      "owner_rate",
+      "single_family_detached_rate",
+      "median_year_built",
+      "pop_density_km2",
+      "median_household_income",
+      "median_home_value",
+      "poverty_rate",
+      "energy_burden",
+      "low_income_share",
+      "renter_share",
+      "pct_minority"
+    ],
+    "xgboost": {
+      "county": {
+        "r2": 0.2197,
+        "spearman": 0.5409
+      },
+      "random": {
+        "r2": 0.4713,
+        "spearman": 0.6982
+      }
+    },
+    "mean_abs_shap": {
+      "pct_minority": 5.1351,
+      "median_household_income": 2.0809,
+      "single_family_detached_rate": 1.9257,
+      "median_home_value": 1.6153,
+      "pop_density_km2": 1.3457,
+      "low_income_share": 0.9514,
+      "median_year_built": 0.6236,
+      "renter_share": 0.3919,
+      "energy_burden": 0.3772,
+      "owner_rate": 0.3022,
+      "poverty_rate": 0.1698
+    }
+  },
+  "caveats": [
+    "Adoption is DeepSolar's 2016 baseline; Maryland's installed base has grown since.",
+    "Stage 1 features barely vary statewide (GHI coefficient of variation 0.017), so expected adoption sits near the statewide mean. That uniformity is the finding: sunlight does not explain who has solar, structure does.",
+    "County-grouped R2 is far below the random-split value. The difference measures how much of adoption is clustered by county, not model failure."
+  ]
+}

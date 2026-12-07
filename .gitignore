@@ -8,6 +8,10 @@ data/processed/*
 !data/processed/.gitkeep
 models/*
 !models/.gitkeep
+# ...but the metrics JSONs are small, are what /model/metrics serves, and have to
+# survive a fresh clone: without them the endpoint 503s and only whoever trained
+# last can show the validation numbers.
+!models/*_metrics.json
 
 # large geospatial / archive files
 *.tif

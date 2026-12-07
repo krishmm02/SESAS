@@ -1,0 +1,65 @@
+{
+  "n_land_cells": 26650,
+  "n_developed_excluded": 752,
+  "developed_rule": "lc_built_frac >= 0.4 -> tier EXCLUDED, not trained on",
+  "n_trainable": 25849,
+  "n_positive": 174,
+  "target": "has_pv (USPVDB facility covers >= 1% of a 1 km cell)",
+  "features": [
+    "slope_mean_deg",
+    "flat_frac",
+    "south_facing_frac",
+    "elev_mean_m",
+    "elev_range_m",
+    "lc_tree_frac",
+    "lc_grass_frac",
+    "lc_crop_frac",
+    "lc_water_frac",
+    "lc_wetland_frac",
+    "dist_line_km",
+    "dist_substation_km"
+  ],
+  "excluded_for_leakage": [
+    "lc_built_frac",
+    "lc_bare_frac",
+    "row",
+    "col"
+  ],
+  "excluded_as_proxy_or_collinear": [
+    "ghi_kwh_m2_day",
+    "slope_p90_deg"
+  ],
+  "leakage_evidence": "built share 0.152 in cells with pre-2021 facilities vs 0.090 post-2021",
+  "cv": "GroupKFold(5) over 20 km spatial blocks",
+  "spatial_cv": {
+    "logistic": {
+      "roc_auc": 0.7958,
+      "avg_precision": 0.0348
+    },
+    "xgboost": {
+      "roc_auc": 0.7261,
+      "avg_precision": 0.0217
+    },
+    "baseline_irradiance": {
+      "roc_auc": 0.4308,
+      "avg_precision": 0.0054
+    },
+    "baseline_substation": {
+      "roc_auc": 0.7445,
+      "avg_precision": 0.0193
+    },
+    "prevalence": 0.0067
+  },
+  "temporal_holdout": {
+    "roc_auc": 0.7319,
+    "avg_precision": 0.0308,
+    "n_late_sites": 71,
+    "late_sites_in_top_10pct": 0.282
+  },
+  "selected": "logistic",
+  "caveats": [
+    "score is a ranking, not a probability: class weighting inflates raw output",
+    "the label is where farms were built, which reflects developer choices and interconnection queues as much as physical suitability",
+    "zoning, land price and parcel ownership are not in the feature set"
+  ]
+}

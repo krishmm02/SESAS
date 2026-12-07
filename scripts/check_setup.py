@@ -34,8 +34,13 @@ def check_import(name, version_of=lambda m: getattr(m, "__version__", "?")):
 check_import("geopandas")
 check_import("rasterio")
 check_import("osgeo.gdal", version_of=lambda m: m.__version__)
+check_import("sklearn")
 check_import("xgboost")
 check_import("shap")
+# pvlib arrived with the endterm services (PVYieldService, SolarSiteService, ROIService).
+# An environment created before that commit satisfies every check above and then fails at
+# uvicorn startup, so it is checked here where the message is actionable.
+check_import("pvlib")
 
 # --- PostGIS -----------------------------------------------------------------
 try:
@@ -66,4 +71,6 @@ if all(results):
     print("All checks passed.")
 else:
     print(f"{results.count(False)} check(s) failed.")
+    print("Missing libraries usually mean a stale environment: "
+          "conda env update -f environment.yml --prune")
     sys.exit(1)

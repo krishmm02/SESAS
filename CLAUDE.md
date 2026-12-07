@@ -359,6 +359,19 @@ python scripts/run_pipeline.py      # must have produced features.tract_features
 python scripts/train_equity.py      # writes scores.tract_equity + models/equity_metrics.json
 ```
 
+**Never retrain to recover a metrics file.** Both models write scores to the *shared* Supabase
+database, so a plain retrain overwrites whatever a teammate last wrote. `models/` is gitignored
+apart from `models/*_metrics.json`, which is committed, so a clone should already have the
+metrics the `/model/metrics` endpoints serve. If one is genuinely missing:
+
+```bash
+python scripts/train_equity.py --metrics-only          # rewrites the JSON only
+python scripts/train_developability.py --metrics-only  # ~7s, leaves scores alone
+```
+
+Both are deterministic (`random_state=0`, `GroupKFold`), so the regenerated metrics describe
+the scores already in the database.
+
 `ml/` is the ML package, kept separate from Krish's `pipeline/`. Training is offline and batch;
 services only ever read what it wrote.
 
@@ -452,7 +465,7 @@ data/raw/          source downloads, gitignored — cache every API pull here
 data/processed/    cleaned outputs, gitignored
 pipeline/          ingestion scripts; db.py returns the PostGIS engine
 services/          FastAPI microservices, one module per service
-models/            trained model artifacts (.json), gitignored
+models/            trained model artifacts, gitignored except *_metrics.json (committed)
 notebooks/         exploration only — nothing load-bearing lives here
 ```
 

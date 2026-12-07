@@ -21,6 +21,12 @@ OpenStreetMap, and the U.S. Large-Scale Solar Photovoltaic Database (USPVDB).
    mamba env create -f environment.yml
    conda activate solar
    ```
+   Already have a `solar` environment from an earlier commit? Update it instead — the
+   endterm services added `pvlib`, and an environment without it starts fine until
+   `services/pv_yield.py` imports:
+   ```
+   conda env update -f environment.yml --prune
+   ```
 3. Copy the env template and fill in your keys:
    ```
    cp .env.example .env        # Windows PowerShell: Copy-Item .env.example .env
