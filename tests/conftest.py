@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 EQUITY = "http://127.0.0.1:8005"
+ROI = "http://127.0.0.1:8008"
 VIZ = "http://127.0.0.1:8006"
 
 
@@ -61,3 +62,10 @@ def viz_url():
     if not _listening(VIZ):
         pytest.skip(f"VisualizationService not listening on {VIZ}")
     return VIZ
+
+
+@pytest.fixture(scope="session")
+def roi_url():
+    if not _listening(ROI):
+        pytest.skip(f"ROIService not listening on {ROI}")
+    return ROI

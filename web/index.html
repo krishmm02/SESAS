@@ -333,8 +333,14 @@ function renderUnscored(p, residents) {
     <p class="empty">This tract has too few households for a reliable adoption rate
        (the threshold is 50), so no equity gap is computed for it.</p>
     ${why}
-    <p class="note">Search a nearby residential street, or click a coloured tract, to see a
-       scored neighbourhood.</p>`;
+    <h2>Rooftop economics</h2>
+    <dl id="roi"><div class="pair"><dt>Loading…</dt><dd></dd></div></dl>
+    <p class="note">No equity score does not mean no solar. The physics and the costs apply
+       to this roof like any other — only the household comparison is missing.</p>`;
+  // The equity question needs households; the economics do not. Commercial blocks, campuses
+  // and airports are exactly where a large roof may be worth planning, so they get the
+  // numbers too, per kW.
+  loadRoi(p.geoid);
 }
 
 function renderPanel(p, residents) {
@@ -375,23 +381,41 @@ async function loadRoi(geoid) {
     const r = await fetch(`../roi/${geoid}`);
     if (!r.ok) throw new Error((await r.json()).detail || r.status);
     const x = await r.json();
-    if (x.error) throw new Error(x.error);
     if (el !== document.getElementById("roi")) return;  // user clicked elsewhere meanwhile
     const pct = v => v == null ? "—" : (v * 100).toFixed(0) + "%";
     const usd = v => "$" + Number(v).toLocaleString();
-    el.innerHTML = [
-      ["System sized to household use", `${fmt(x.system_kw, 1)} kW`],
-      ["Annual output", `${Number(x.annual_kwh).toLocaleString()} kWh`],
-      ["Installed cost", usd(x.net_cost)],
-      ["Annual bill savings", usd(x.annual_savings)],
+
+    // A tract with no households - a commercial or industrial block, a campus, an airport -
+    // has well-defined economics but no size to quote them at, so ROIService returns them
+    // per kW. Saying that beats the old behaviour, which showed "Unavailable" beside advice
+    // to go and check the services when nothing at all was wrong with them.
+    const perKw = x.sizing === "per_kw";
+    const unit = perKw ? " / kW" : "";
+    const head = perKw
+      ? [["Basis", "per kW installed"],
+         ["Annual output", `${Number(x.annual_kwh).toLocaleString()} kWh / kW`]]
+      : [["System sized to household use", `${fmt(x.system_kw, 1)} kW`],
+         ["Annual output", `${Number(x.annual_kwh).toLocaleString()} kWh`]];
+    el.innerHTML = head.concat([
+      ["Installed cost", usd(x.net_cost) + unit],
+      [perKw ? "Annual value of output" : "Annual bill savings", usd(x.annual_savings) + unit],
       ["Simple payback", `${fmt(x.simple_payback_years, 1)} yr`],
       ["Cost as share of median income", pct(x.net_cost_share_of_income)],
-    ].map(([k, v]) => `<div class="pair"><dt>${k}</dt><dd>${v}</dd></div>`).join("") +
-      `<div class="sub" style="margin-top:6px">No federal credit (ended 2025). Payback is
-       near-identical statewide because sunlight is; the upfront cost against income is not.</div>`;
+    ]).map(([k, v]) => `<div class="pair"><dt>${k}</dt><dd>${v}</dd></div>`).join("") +
+      `<div class="sub" style="margin-top:6px">${
+        perKw
+        ? `No households recorded in this tract, so there is no bill to size a system
+           against &mdash; these are per-kW figures. Payback does not depend on size here,
+           because no household consumption caps the savings. Use <b>Plan solar panels</b>
+           to lay out a real roof.`
+        : x.net_cost_share_of_income == null
+        ? `Affordability is blank because the Census publishes no median income for this
+           tract &mdash; too few responding households. Cost and payback above still hold.`
+        : `No federal credit (ended 2025). Payback is near-identical statewide because
+           sunlight is; the upfront cost against income is not.`}</div>`;
   } catch (e) {
-    el.innerHTML = `<div class="sub">Unavailable (${e.message}). Open the dashboard through
-      the gateway on port 8000, with Yield and ROI services running.</div>`;
+    el.innerHTML = `<div class="sub">Could not reach ROIService (${e.message}). The rest of
+      this panel is unaffected &mdash; equity scores come from a different service.</div>`;
   }
 }
 
@@ -611,6 +635,9 @@ async function search(params) {
     const body = await r.json();
     if (!r.ok) throw new Error(body.detail || r.statusText);
 
+    // equity is null for the handful of tracts with too few households to score. The
+    // address still resolved, so everything else on this path still runs; renderPanel
+    // falls through to renderUnscored, which now carries the economics.
     const {location, equity, building, residents} = body;
     lastSearch = {location, building};
     const geoid = location.geoid;
@@ -627,7 +654,7 @@ async function search(params) {
     layer.eachLayer(l => { if (l.feature.properties.geoid === geoid) target = l; });
     if (selected) layer.resetStyle(selected);
     selected = target;
-    renderPanel(target ? target.feature.properties : equity, residents);
+    renderPanel(target ? target.feature.properties : (equity || {geoid}), residents);
 
     // Pin the exact point and outline the rooftop, then fly in on satellite to show it.
     if (pin) map.removeLayer(pin);

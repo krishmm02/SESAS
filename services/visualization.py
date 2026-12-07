@@ -181,11 +181,18 @@ def lookup(
         e = requests.get(f"{EQUITY_URL}/equity/{located['geoid']}", timeout=TIMEOUT)
     except requests.RequestException as exc:
         raise HTTPException(503, f"EquityGapService unavailable at {EQUITY_URL}: {exc}") from exc
+    # An unscored tract is not a failed lookup. Raising 404 here meant that searching any
+    # address on a campus, a base, an airport or a commercial block threw away a perfectly
+    # good geocode: no pin, no building outline, no economics - just an error where the
+    # panel should be. The address resolved fine; only the equity score is absent, and the
+    # physics still applies to that roof. So the score comes back null with a reason and the
+    # client decides what to show.
     if e.status_code == 404:
-        raise HTTPException(404, f"tract {located['geoid']} has no score - too few "
-                                 "households for a reliable adoption rate")
-    if e.status_code != 200:
+        equity, unscored = None, "too few households for a reliable adoption rate"
+    elif e.status_code != 200:
         raise HTTPException(e.status_code, e.json().get("detail", e.text))
+    else:
+        equity, unscored = e.json(), None
 
     # Who lives there, from SocioEconService. It is what explains the 10 unscored tracts -
     # campuses, bases, prisons and airports, where residents live in group quarters or
@@ -205,7 +212,8 @@ def lookup(
         except HTTPException:
             pass  # no outline mapped, or OSM unreachable: the pin is enough
 
-    return {"location": located, "equity": e.json(), "building": building, "residents": residents}
+    return {"location": located, "equity": equity, "unscored_reason": unscored,
+            "building": building, "residents": residents}
 
 
 @app.get("/site/{endpoint}")

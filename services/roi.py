@@ -36,6 +36,7 @@ SITE_URL = os.getenv("SITE_SERVICE_URL", "http://127.0.0.1:8011")
 TIMEOUT = 20
 LIFETIME_YEARS = 25
 DEGRADATION = 0.005  # output lost per year
+PER_KW = 1.0  # basis when there is no household to size a system against
 
 
 def fetch(base: str, path: str, params: dict | None = None):
@@ -53,11 +54,24 @@ def roi(y: dict, s: dict | None, kw: float | None, cost_per_w: float, price: flo
     """y is a 1 kW YieldService row, s a SocioEconService row (None if the tract has none)."""
     bill = (s or {}).get("avg_electricity_cost")
     income = (s or {}).get("median_household_income")
+    households = (s or {}).get("households")
     use_kwh = bill / price if bill else None
-    if kw is None:
-        if not use_kwh:
-            return {"geoid": y["geoid"], "error": "no household bill data; pass ?kw= to size the system"}
+
+    if kw is not None:
+        sizing = "requested"
+    elif use_kwh:
         kw = round(use_kwh / y["specific_yield_kwh_kw"], 1)
+        sizing = "household"
+    else:
+        # No household to size against: commercial and industrial tracts, campuses, bases,
+        # airports, open water. This used to return {"error": ...}, which the dashboard
+        # rendered as "Unavailable" next to advice to check the services - alarming, and
+        # wrong, because nothing was down. The economics are perfectly well defined here;
+        # only the SIZE is unknown. With no household consumption to cap savings against,
+        # payback and the lifetime multiple are independent of system size, so per-kW
+        # figures are exact rather than a guess. Use the panel planner to size a real roof.
+        kw = PER_KW
+        sizing = "per_kw"
 
     kwh = y["specific_yield_kwh_kw"] * kw
     gross = kw * 1000 * cost_per_w
@@ -66,6 +80,10 @@ def roi(y: dict, s: dict | None, kw: float | None, cost_per_w: float, price: flo
     lifetime = sum(savings * (1 - DEGRADATION) ** t for t in range(LIFETIME_YEARS))
     return {
         "geoid": y["geoid"],
+        # "household": sized to this tract's own average bill. "per_kw": no household data,
+        # so every figure below is per kW installed. "requested": caller passed ?kw=.
+        "sizing": sizing,
+        "households": households,
         "system_kw": kw,
         "annual_kwh": round(kwh),
         "household_use_kwh": round(use_kwh) if use_kwh else None,
@@ -75,9 +93,12 @@ def roi(y: dict, s: dict | None, kw: float | None, cost_per_w: float, price: flo
         "simple_payback_years": round(net / savings, 1),
         "lifetime_net_savings": round(lifetime - net),
         "avg_household_electricity_cost": bill,
+        "median_household_income": income,
         "bill_offset_share": round(savings / bill, 3) if bill else None,
         # Payback barely varies statewide (sunlight is uniform); what varies is whether a
-        # household can front the cost. This is the equity-relevant number.
+        # household can front the cost. This is the equity-relevant number. It is null
+        # wherever ACS reports no median income - either nobody lives there, or the tract
+        # has too few responding households for the Census to publish a figure.
         "net_cost_share_of_income": round(net / income, 3) if income else None,
     }
 
