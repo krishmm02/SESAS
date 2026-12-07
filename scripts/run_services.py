@@ -113,13 +113,27 @@ def main(argv: list[str]) -> int:
     signal.signal(signal.SIGINT, shutdown)
     signal.signal(signal.SIGTERM, shutdown)
 
+    # One service exiting must NOT take the others down. This launcher used to call
+    # shutdown() on the first exit, which meant `kill $(lsof -ti:8008)` stopped all twelve -
+    # the exact opposite of the independence the architecture claims, and a live demo of
+    # killing a service would have taken the whole system with it. Now a death is reported
+    # once and the survivors keep serving; only Ctrl+C, or losing every service, stops the run.
+    reported: set[str] = set()
     try:
         while not stopping.is_set():
+            alive = 0
             for name, p in procs:
-                if p.poll() is not None:
-                    print(f"\n  {name} exited with code {p.returncode}", file=sys.stderr)
-                    shutdown()
-                    break
+                if p.poll() is None:
+                    alive += 1
+                elif name not in reported:
+                    reported.add(name)
+                    print(f"\n  {name} exited with code {p.returncode} - "
+                          f"{len(procs) - len(reported)} service(s) still serving. "
+                          f"Restart it with: python scripts/run_services.py {name}\n",
+                          file=sys.stderr)
+            if alive == 0:
+                print("\n  every service has exited.", file=sys.stderr)
+                shutdown()
             time.sleep(0.5)
     finally:
         for _, p in procs:
