@@ -303,7 +303,7 @@ attributable to the right service.
 ```bash
 python scripts/run_services.py            # all eleven, Ctrl+C stops them
 python scripts/run_services.py --list     # names and ports
-pytest -v                                 # 47 tests
+pytest -v                                 # 74 tests
 pytest -v -m "not live"                   # invariants only, no services needed
 ```
 
@@ -332,7 +332,35 @@ the planner reaches it through the gateway, falling back to energy only. SolarSi
 only - no SocioEcon or equity data - so it works the same on open land. Three mounts: pitched
 roof (flush, south-nearer slope only), flat roof (10° racks facing south), ground (30° racks,
 GCR 0.4). OSM does not record roof shape, so the default is a guess from the building tag and
-size; the mount menu overrides it.
+size; the mount menu overrides it. **Relaxed placement** (checkbox, or "Place anyway" when
+nothing fits) cuts margins to 0.3 m and allows the slope facing away from south, for small
+roofs such as 5.5 m deep townhouses where the standard rules fit zero. Far-slope panels are
+estimated at their real azimuth (two SolarSite/ROI calls, summed), so the lower output is
+shown rather than hidden. It resets to off for each new surface.
+
+**Commercial buildings and unscored tracts** are priced as businesses, never as households.
+A tract under 50 households (campus, base, prison, airport) gets per-kW economics at the
+Maryland commercial rate ($0.1711, EIA) with the 30% IRC 48E credit; it used to be sized to
+its handful of households' bill (UMBC: 3.9 kW for 17 households). A searched non-residential
+building gets `/roi/building`: the system is what its OSM roof holds (flat racks if
+`roof:shape=flat` or unknown), its use is floor area (footprint × OSM levels) × CBECS 2018
+kWh/ft² for its type, and savings are capped at that use. Small `building=yes` footprints
+(<500 m²) count as houses and keep the household view. The unscored tract's equity panel shows
+`/equity/{geoid}/neighbours` — the median gap of bordering scored tracts — labelled as
+**context, never as the tract's own score** (imputing one would be the noise §2.4 keeps out).
+Defaults and sources are in the `services/roi.py` docstring; the $/W tiers are LBNL figures
+reported secondhand and should be checked against Tracking the Sun before quoting.
+
+**Existing solar on a roof.** Building level only, and never fed into the equity model (the
+tract gap stays on DeepSolar). GeocodingService reports `existing_solar` for an outline when
+OSM maps `generator:source=solar` inside it - rare in Maryland, so null means *not mapped*,
+not *no panels*. Otherwise the address card takes a kW figure from the user. ROIService takes
+`existing_kw` on `/roi/{geoid}` and `/roi/building`: existing output covers use first, new
+systems are sized to and capped at the use left (`sizing="already_covered"` when nothing is
+left), and on a building existing modules take their share of roof capacity. The planner
+draws existing panels grey (OSM arrays as mapped, else N modules on the best part of the roof
+for the user to drag), fills new panels around them, and estimates new panels only. A tray
+checkbox marks hand-dropped panels as existing, to trace a real roof.
 
 **Address search** suggests as you type (`/suggest`, backed by Photon over OpenStreetMap:
 typo- and abbreviation-tolerant, Maryland only). A picked suggestion sends its coordinates to

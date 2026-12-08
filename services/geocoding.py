@@ -19,6 +19,7 @@ fair-use services, so responses are cached and the dashboard debounces keystroke
 """
 
 import os
+import re
 from functools import lru_cache
 
 import requests
@@ -177,11 +178,57 @@ def suggest(q: str = Query(min_length=3, max_length=200, description="partial ad
     return list(_photon(q.strip().lower(), limit))
 
 
+def _osm(path: str) -> dict | None:
+    try:
+        r = requests.get(f"{OSM_API_URL}{path}", timeout=TIMEOUT, headers={"User-Agent": USER_AGENT})
+        if r.status_code in (404, 410):
+            return None
+        r.raise_for_status()
+        return r.json()
+    except requests.RequestException as e:
+        raise HTTPException(503, f"OpenStreetMap API unavailable: {e}") from e
+
+
+def _building_at(lon: float, lat: float) -> int | None:
+    """Id of the OSM building way containing this point. Most Maryland house addresses are
+    mapped as a bare address node dropped inside a separate, unlinked building outline
+    (every house on Carmella Dr, Halethorpe), so following the node alone finds nothing."""
+    d = 0.0003  # ~30 m: one house and its neighbours
+    data = _osm(f"/map.json?bbox={lon - d},{lat - d},{lon + d},{lat + d}")
+    if not data:
+        return None
+    nodes = {e["id"]: (e["lon"], e["lat"]) for e in data["elements"] if e["type"] == "node"}
+    for e in data["elements"]:
+        if e["type"] != "way" or "building" not in e.get("tags", {}):
+            continue
+        ring = [nodes[n] for n in e["nodes"] if n in nodes]
+        if len(ring) >= 4 and _contains(ring, lon, lat):
+            return e["id"]
+    return None
+
+
+def _contains(ring: list, x: float, y: float) -> bool:
+    """Ray-casting point-in-polygon; a house is small enough that lon/lat is flat."""
+    inside = False
+    for (x1, y1), (x2, y2) in zip(ring, ring[1:] + ring[:1]):
+        if (y1 > y) != (y2 > y) and x < x1 + (y - y1) * (x2 - x1) / (y2 - y1):
+            inside = not inside
+    return inside
+
+
 @lru_cache(maxsize=1024)
 def _outline(osm_type: str, osm_id: int) -> dict | None:
-    """GeoJSON polygon of an OSM building way, or None if it is not one."""
+    """GeoJSON polygon of an OSM building way, or None if it is not one. An address node
+    resolves to the building outline it sits inside."""
+    if osm_type == "N":
+        node = _osm(f"/node/{osm_id}.json")
+        if not node:
+            return None
+        n = node["elements"][0]
+        way = _building_at(n["lon"], n["lat"])
+        return _outline("W", way) if way else None
     if osm_type != "W":
-        return None  # address nodes have no outline; multipolygon relations are rare for houses
+        return None  # multipolygon relations are rare for houses
     try:
         r = requests.get(f"{OSM_API_URL}/way/{osm_id}/full.json", timeout=TIMEOUT,
                          headers={"User-Agent": USER_AGENT})
@@ -198,7 +245,53 @@ def _outline(osm_type: str, osm_id: int) -> dict | None:
     ring = [nodes[n] for n in way["nodes"] if n in nodes]
     return {"type": "Feature", "geometry": {"type": "Polygon", "coordinates": [ring]},
             "properties": {"osm_id": osm_id, "building": way["tags"]["building"],
-                           "levels": way["tags"].get("building:levels")}}
+                           "levels": way["tags"].get("building:levels"),
+                           "roof_shape": way["tags"].get("roof:shape"),
+                           "name": way["tags"].get("name"),
+                           "existing_solar": _solar_on(ring)}}
+
+
+def _kw(value: str | None) -> float | None:
+    """'5 kW', '5.2 kWp', '5000 W', '0.4 MW' -> kW. None for 'yes' or anything unparseable."""
+    m = re.match(r"\s*([\d.]+)\s*([kKmM]?)W", value or "")
+    if not m:
+        return None
+    return float(m.group(1)) * {"": 0.001, "k": 1, "K": 1, "m": 1000, "M": 1000}[m.group(2)]
+
+
+def _solar_on(ring: list) -> dict | None:
+    """Rooftop PV that OpenStreetMap maps inside this outline, or None if none is mapped.
+
+    Mappers tag it power=generator + generator:source=solar, as a point or an array outline.
+    Coverage in Maryland is sparse (none on UMBC, the Inner Harbor or Halethorpe when this
+    was written), so None means "not mapped", never "no panels" - the dashboard lets the
+    user say so instead."""
+    xs, ys = [p[0] for p in ring], [p[1] for p in ring]
+    try:
+        data = _osm(f"/map.json?bbox={min(xs)},{min(ys)},{max(xs)},{max(ys)}")
+    except HTTPException:
+        return None  # too many features in a huge footprint, or OSM down: just not known
+    if not data:
+        return None
+    nodes = {e["id"]: (e["lon"], e["lat"]) for e in data["elements"] if e["type"] == "node"}
+    kw, modules, arrays, found = 0.0, 0, [], 0
+    for e in data["elements"]:
+        t = e.get("tags", {})
+        if t.get("generator:source") != "solar" and t.get("generator:method") != "photovoltaic":
+            continue
+        pts = [(e["lon"], e["lat"])] if e["type"] == "node" else \
+              [nodes[n] for n in e.get("nodes", []) if n in nodes]
+        if not pts or not _contains(ring, sum(p[0] for p in pts) / len(pts), sum(p[1] for p in pts) / len(pts)):
+            continue
+        found += 1
+        kw += _kw(t.get("generator:output:electricity")) or 0
+        modules += int(t["generator:solar:modules"]) if t.get("generator:solar:modules", "").isdigit() else 0
+        if e["type"] == "way" and len(pts) >= 4:
+            arrays.append(pts)
+    if not found:
+        return None
+    return {"kw": round(kw, 2) or None, "panels": modules or None, "arrays": arrays,
+            "source": "OpenStreetMap"}
 
 
 @app.get("/geocode/building")

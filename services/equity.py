@@ -68,3 +68,44 @@ def list_equity(county: str | None = Query(None, pattern=COUNTY, description="e.
 @app.get("/equity/{geoid}")
 def get_equity(geoid: str = Path(pattern=GEOID, description="e.g. 24510070100")) -> dict:
     return tract_row(TABLE, geoid, schema="scores")
+
+
+NEIGHBOURS_SQL = f"""
+SELECT e.geoid, e.gap, e.gap_percentile, e.priority_tier, e.barrier_1, e.expected_adoption,
+       e.actual_adoption
+FROM raw.tracts me
+JOIN raw.tracts t ON t.geoid <> me.geoid AND ST_Intersects(t.geometry, ST_Buffer(me.geometry, 1))
+JOIN scores."{TABLE}" e ON e.geoid = t.geoid
+WHERE me.geoid = :g AND e.gap IS NOT NULL
+ORDER BY e.gap DESC
+"""
+
+
+@app.get("/equity/{geoid}/neighbours")
+def get_neighbours(geoid: str = Path(pattern=GEOID, description="e.g. 24005492500")) -> dict:
+    """The scored tracts bordering this one: context for a tract that cannot be scored.
+
+    Never a score for the tract itself. A campus or base with 17 households has no
+    meaningful adoption rate, and imputing one would be exactly the noise the 50-household
+    threshold exists to keep out. What a planner can use is the community around it.
+    The tier of the median is read off the same percentile cut-points as the model's tiers.
+    """
+    tract_row(TABLE, geoid, schema="scores")  # 404 for an unknown tract
+    rows = query(NEIGHBOURS_SQL, {"g": geoid})
+    if not rows:
+        return {"geoid": geoid, "neighbours": [], "median_gap": None,
+                "median_gap_percentile": None, "median_tier": None, "tier_counts": {}}
+    gaps = sorted(r["gap"] for r in rows)
+    pcts = sorted(r["gap_percentile"] for r in rows)
+    mid = len(rows) // 2
+    median = gaps[mid] if len(rows) % 2 else (gaps[mid - 1] + gaps[mid]) / 2
+    pct = pcts[mid] if len(rows) % 2 else (pcts[mid - 1] + pcts[mid]) / 2
+    counts = {}
+    for r in rows:
+        counts[r["priority_tier"]] = counts.get(r["priority_tier"], 0) + 1
+    return {
+        "geoid": geoid, "neighbours": rows,
+        "median_gap": round(median, 3), "median_gap_percentile": round(pct, 4),
+        "median_tier": "HIGH" if pct > 0.75 else "MEDIUM" if pct > 0.5 else "LOW",
+        "tier_counts": counts,
+    }

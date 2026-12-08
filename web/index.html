@@ -175,6 +175,10 @@
         <select id="pl-mount" title="How the panels are mounted">
           <option value="roof">Pitched roof, flush</option><option value="flat">Flat roof, racks</option>
           <option value="ground">Ground racks</option></select></div>
+      <label class="sub" style="display:flex;gap:6px;align-items:flex-start;margin-top:6px;text-transform:none;letter-spacing:0">
+        <input type="checkbox" id="pl-relax" style="margin-top:2px">
+        <span>Relaxed placement: 0.3 m margins and either roof slope. Fits more on small roofs;
+          lower output and not checked against fire setbacks.</span></label>
       <div id="pl-fit" class="fit"></div>
 
       <h2>Panels</h2>
@@ -186,6 +190,10 @@
       </div>
       <div id="pl-tile" draggable="true" role="button" tabindex="0"><i></i><span>Drag a 400 W panel onto the
         map, or click here then click the map. Drag placed panels to move them; right-click one to remove it.</span></div>
+      <label class="sub" style="display:flex;gap:6px;align-items:flex-start;margin-top:6px;text-transform:none;letter-spacing:0">
+        <input type="checkbox" id="pl-ex-mode" style="margin-top:2px">
+        <span>Mark panels I drop as <b>already installed</b> (grey): trace the panels on the roof
+          today, then add new ones around them.</span></label>
       <div id="pl-placed" class="sub" style="margin-top:8px"></div>
 
       <h2>Sun potential</h2>
@@ -333,14 +341,145 @@ function renderUnscored(p, residents) {
     <p class="empty">This tract has too few households for a reliable adoption rate
        (the threshold is 50), so no equity gap is computed for it.</p>
     ${why}
+    <h2>Neighbourhood context</h2>
+    <div id="nbr"><div class="sub">Loading…</div></div>
     <h2>Rooftop economics</h2>
     <dl id="roi"><div class="pair"><dt>Loading…</dt><dd></dd></div></dl>
     <p class="note">No equity score does not mean no solar. The physics and the costs apply
        to this roof like any other — only the household comparison is missing.</p>`;
   // The equity question needs households; the economics do not. Commercial blocks, campuses
   // and airports are exactly where a large roof may be worth planning, so they get the
-  // numbers too, per kW.
+  // numbers too, per kW at commercial prices, or sized to the roof when a building is picked.
   loadRoi(p.geoid);
+  loadNeighbours(p.geoid);
+}
+
+// The communities around an unscored tract, from EquityGapService. Labelled as context,
+// never as this tract's score: 17 households cannot carry an adoption rate.
+async function loadNeighbours(geoid) {
+  const el = document.getElementById("nbr");
+  try {
+    const r = await fetch(`../equity/${geoid}/neighbours`);
+    if (!r.ok) throw new Error((await r.json()).detail || r.status);
+    const x = await r.json();
+    if (el !== document.getElementById("nbr")) return;
+    if (!x.neighbours.length) { el.innerHTML = `<div class="sub">No scored tract borders this one.</div>`; return; }
+    const g = v => (v > 0 ? "+" : "") + fmt(v);
+    el.innerHTML = `
+      <span class="tier ${x.median_tier}">SURROUNDINGS: ${x.median_tier}</span>
+      <div class="big ${x.median_gap > 0 ? "pos" : "neg"}">${g(x.median_gap)}</div>
+      <div class="sub">median gap of the ${x.neighbours.length} scored tracts bordering this one
+        &mdash; <b>not this tract's own score</b></div>
+      <dl>${x.neighbours.map(n => `<div class="pair"><dt>${esc(n.geoid)} · ${n.priority_tier}
+        <span class="sub">${LABELS[n.barrier_1] || n.barrier_1 || ""}</span></dt>
+        <dd>${g(n.gap)}</dd></div>`).join("")}</dl>`;
+  } catch (e) {
+    el.innerHTML = `<div class="sub">Could not reach EquityGapService (${esc(String(e.message))}).</div>`;
+  }
+}
+
+// ---- panels already on the searched roof --------------------------------------------
+// From OpenStreetMap when someone mapped them (rarely, in Maryland), otherwise entered by the
+// user. Applies to the searched building only, and never feeds the equity score: the tract
+// gap stays on DeepSolar, so one entry cannot move a neighbourhood.
+let existing = null;   // {kw, panels, arrays, source} | {kw: null, source} if mapped but unsized
+const existingKw = geoid => existing?.kw && lastSearch?.location.geoid === geoid ? existing.kw : null;
+
+function existingFromOsm(building) {
+  const s = building?.properties?.existing_solar;
+  if (!s) return null;
+  return {kw: s.kw || (s.panels ? s.panels * 0.4 : null), panels: s.panels, arrays: s.arrays || [],
+          source: "OpenStreetMap"};
+}
+
+function existingRows(kw, kwh, share, whose) {
+  return [["Already installed", `${fmt(kw, 1)} kW · ${Number(kwh).toLocaleString()} kWh / yr`],
+          [`Covers of ${whose} use`, share == null ? "—" : `${(share * 100).toFixed(0)}%`]]
+    .map(([k, v]) => `<div class="pair"><dt>${k}</dt><dd>${v}</dd></div>`).join("") +
+    `<div class="sub" style="margin:2px 0 8px">Source: ${esc(existing?.source || "")}. Figures
+      below are for <b>adding</b> panels.</div>`;
+}
+
+function renderExistingUi() {
+  const box = document.getElementById("existing-ui");
+  if (!box) return;
+  const known = existing?.kw;
+  box.innerHTML = known
+    ? `<span class="chip">☀ Existing solar: ${fmt(existing.kw, 1)} kW
+         <span class="sub">(${esc(existing.source)})</span></span>
+       <a href="#" id="ex-edit" class="sub">change</a>`
+    : `<div class="sub">${existing ? "OpenStreetMap shows panels here but not their size. " : ""}
+         Already has solar? <input id="ex-kw" type="number" min="0.4" step="0.1" placeholder="kW"
+         style="width:64px"> <button type="button" class="btn" id="ex-set">Apply</button></div>`;
+  document.getElementById("ex-edit")?.addEventListener("click", e => {
+    e.preventDefault(); existing = existing.source === "entered by you" ? null : {...existing, kw: null};
+    renderExistingUi();
+  });
+  document.getElementById("ex-set")?.addEventListener("click", () => {
+    const kw = Number(document.getElementById("ex-kw").value);
+    if (!(kw > 0)) return;
+    existing = {kw, panels: null, arrays: [], source: "entered by you"};
+    renderExistingUi(); refreshEconomics();
+  });
+}
+
+// Re-prices whichever economics the panel is showing, after the existing system changed.
+function refreshEconomics() {
+  const el = document.getElementById("roi");
+  if (!el || !lastSearch) return;
+  if (el.dataset.building) loadBuildingRoi(lastSearch.osm_type, lastSearch.osm_id, true);
+  else loadRoi(lastSearch.location.geoid);
+  if (planner.active) planner.open(true);
+}
+
+// A picked building is priced as itself: sized to its roof, its use from its floor area and
+// type (CBECS), commercial rate and install price. Houses keep the household view above.
+async function loadBuildingRoi(osm_type, osm_id) {
+  const el = document.getElementById("roi");
+  if (!el) return;
+  let x;
+  try {
+    const q = {osm_type, osm_id};
+    if (existing?.kw) q.existing_kw = existing.kw;
+    const r = await fetch(`../roi/building?${new URLSearchParams(q)}`);
+    if (!r.ok) return;  // no outline or too small: the tract economics stay
+    x = await r.json();
+  } catch { return; }
+  if (x.sector !== "commercial" || el !== document.getElementById("roi")) return;
+  el.dataset.building = "1";
+  el.previousElementSibling.textContent = "Building economics — commercial";
+  const usd = v => v == null ? "—" : "$" + Number(v).toLocaleString();
+  const num = v => Number(v).toLocaleString();
+  const yr = v => v == null ? "—" : `${fmt(v, 1)} yr`;
+  const a = x.assumptions;
+  const ex = x.existing;
+  const had = ex ? existingRows(ex.kw, ex.annual_kwh, ex.share_of_use, "the building's") : "";
+  if (ex && !x.panels) {
+    el.innerHTML = had + `<div class="sub">The existing panels already take the roof's usable
+      area (about ${num(x.roof_capacity_panels)} modules), so there is no room to add more.</div>`;
+    return;
+  }
+  el.innerHTML = had + [
+    ["Building type", `${esc(x.building_type)} → CBECS ${esc(x.cbecs_activity.replace("_", " "))}`],
+    ["Roof / floors", `${num(x.roof_m2)} m² · ${x.floors} floor${x.floors === 1 ? "" : "s"}`],
+    [ex ? "Panels that still fit" : "System on this roof",
+     `${num(x.panels)}${ex ? ` of ${num(x.roof_capacity_panels)}` : ""} panels · ${fmt(x.system_kw, 0)} kW (${x.mount})`],
+    ["Annual output", `${num(x.annual_kwh)} kWh`],
+    ["Building's estimated use", `${num(x.building_use_kwh)} kWh`],
+    ["Share of use covered", `${(x.solar_share_of_use * 100).toFixed(0)}%`],
+    ["Installed cost (after 30% credit)", usd(x.net_cost)],
+    ["Annual bill savings", usd(x.annual_savings)],
+    ["Simple payback", yr(x.simple_payback_years)],
+    ["Payback without the credit", yr(x.simple_payback_years_no_credit)],
+    ["25-year net savings", usd(x.lifetime_net_savings)],
+    ["CO₂ avoided", `${num(Math.round(x.co2_avoided_kg_year / 1000))} t / yr`],
+  ].map(([k, v]) => `<div class="pair"><dt>${k}</dt><dd>${v}</dd></div>`).join("") +
+    `<div class="sub" style="margin-top:6px">Priced as a business, not a household:
+      $${a.price_per_kwh}/kWh (EIA Maryland commercial, 2026), $${a.cost_per_w}/W installed
+      for this size, 30% federal business credit (IRC 48E, needs service by end-2027).
+      Use is ${a.cbecs_kwh_per_ft2} kWh/ft² for this building type (CBECS 2018) &times;
+      ${num(x.floor_area_ft2)} ft²${x.floors_source.startsWith("assumed") ? " — floors assumed 1, OSM has no count" : ""}.
+      ${Math.round(a.roof_clear_share * 100)}% of the roof assumed clear of equipment.</div>`;
 }
 
 function renderPanel(p, residents) {
@@ -378,12 +517,24 @@ function renderPanel(p, residents) {
 async function loadRoi(geoid) {
   const el = document.getElementById("roi");
   try {
-    const r = await fetch(`../roi/${geoid}`);
+    const ex = existingKw(geoid);
+    const r = await fetch(`../roi/${geoid}${ex ? `?existing_kw=${ex}` : ""}`);
     if (!r.ok) throw new Error((await r.json()).detail || r.status);
     const x = await r.json();
     if (el !== document.getElementById("roi")) return;  // user clicked elsewhere meanwhile
+    if (el.dataset.building) return;  // the picked building's own economics already won
     const pct = v => v == null ? "—" : (v * 100).toFixed(0) + "%";
     const usd = v => "$" + Number(v).toLocaleString();
+
+    // Panels already on the searched roof cover the household's use first; what follows is
+    // the case for adding more, which can be none at all.
+    const had = x.existing_kw ? existingRows(x.existing_kw, x.existing_kwh, x.existing_share_of_use, "household") : "";
+    if (x.sizing === "already_covered") {
+      el.innerHTML = had + `<div class="sub" style="margin-top:6px">The panels already here cover a
+        typical household's use in this tract, so more would mostly export power, which Maryland
+        net metering credits well below retail. Nothing to add on savings grounds.</div>`;
+      return;
+    }
 
     // A tract with no households - a commercial or industrial block, a campus, an airport -
     // has well-defined economics but no size to quote them at, so ROIService returns them
@@ -394,9 +545,10 @@ async function loadRoi(geoid) {
     const head = perKw
       ? [["Basis", "per kW installed"],
          ["Annual output", `${Number(x.annual_kwh).toLocaleString()} kWh / kW`]]
-      : [["System sized to household use", `${fmt(x.system_kw, 1)} kW`],
+      : [[x.existing_kw ? "More panels, sized to the use left" : "System sized to household use",
+          `${fmt(x.system_kw, 1)} kW`],
          ["Annual output", `${Number(x.annual_kwh).toLocaleString()} kWh`]];
-    el.innerHTML = head.concat([
+    el.innerHTML = had + head.concat([
       ["Installed cost", usd(x.net_cost) + unit],
       [perKw ? "Annual value of output" : "Annual bill savings", usd(x.annual_savings) + unit],
       ["Simple payback", `${fmt(x.simple_payback_years, 1)} yr`],
@@ -404,10 +556,10 @@ async function loadRoi(geoid) {
     ]).map(([k, v]) => `<div class="pair"><dt>${k}</dt><dd>${v}</dd></div>`).join("") +
       `<div class="sub" style="margin-top:6px">${
         perKw
-        ? `No households recorded in this tract, so there is no bill to size a system
-           against &mdash; these are per-kW figures. Payback does not depend on size here,
-           because no household consumption caps the savings. Use <b>Plan solar panels</b>
-           to lay out a real roof.`
+        ? `Too few households here to size against, so this is priced as commercial land,
+           per kW: $${x.assumptions.price_per_kwh}/kWh (EIA Maryland commercial) and the 30%
+           federal business credit. Search a building to size it to its own roof, or use
+           <b>Plan solar panels</b> to lay one out.`
         : x.net_cost_share_of_income == null
         ? `Affordability is blank because the Census publishes no median income for this
            tract &mdash; too few responding households. Cost and payback above still hold.`
@@ -639,7 +791,8 @@ async function search(params) {
     // address still resolved, so everything else on this path still runs; renderPanel
     // falls through to renderUnscored, which now carries the economics.
     const {location, equity, building, residents} = body;
-    lastSearch = {location, building};
+    lastSearch = {location, building, osm_type: params.osm_type, osm_id: params.osm_id};
+    existing = existingFromOsm(building);
     const geoid = location.geoid;
     // Switch counties if the address is outside the one on screen, then select its tract.
     const county = geoid.slice(0, 5);
@@ -655,6 +808,7 @@ async function search(params) {
     if (selected) layer.resetStyle(selected);
     selected = target;
     renderPanel(target ? target.feature.properties : (equity || {geoid}), residents);
+    if (building && params.osm_type && params.osm_id) loadBuildingRoi(params.osm_type, params.osm_id);
 
     // Pin the exact point and outline the rooftop, then fly in on satellite to show it.
     if (pin) map.removeLayer(pin);
@@ -673,8 +827,10 @@ async function search(params) {
         ? "Rooftop outlined in yellow (building footprint from OpenStreetMap)."
         : "Pinned on the map. OpenStreetMap has no footprint for this building."}
         <div class="sub">${esc(location.tract_name || "")} · tract ${esc(geoid)}</div>
+        <div id="existing-ui" style="margin-top:8px"></div>
         ${building ? `<button type="button" class="btn primary" style="margin-top:8px"
           onclick="planner.open(true)">☀ Plan panels on this roof</button>` : ""}</div>`);
+    renderExistingUi();
     // Searching from inside the planner moves the planner to that rooftop.
     if (planner.active) { if (layer) map.removeLayer(layer); if (building) planner.open(true); }
   } catch (e) {

@@ -9,11 +9,16 @@
 const planner = (() => {
   const M_PER_DEG_LAT = 110574, M_PER_DEG_LON = 111320;
   const MAX_DRAWN = 6000;   // Leaflet draws this many on a canvas comfortably
-  const COLORS = {panel: "#1d3557", edge: "#a8dadc", bad: "#b2182b", roof: "#ffd400", land: "#ffffff"};
+  const COLORS = {panel: "#1d3557", edge: "#a8dadc", bad: "#b2182b", roof: "#ffd400", land: "#ffffff",
+                  existing: "#8d99ae"};
 
   let spec = null, active = false;
   let surface = null;          // {pts: [[lat, lon]...], kind: "roof"|"ground", label}
   let surfaceLayer = null, panels = [], layout = [], theta = 0, origin = null;
+  // Panels already on the roof: grey modules the user can drag (p.existing), and array
+  // outlines OpenStreetMap maps (obstacles, local metres). Both are kept out of new layouts
+  // and out of the new-panel estimate.
+  let obstacles = [], obstacleLayer = null;
   let drawing = null, estimateTimer = null, estimateAbort = null;
   const renderer = L.canvas({padding: 0.5});
   const fmtN = (v, d = 0) => Number(v).toLocaleString(undefined, {maximumFractionDigits: d, minimumFractionDigits: d});
@@ -46,10 +51,18 @@ const planner = (() => {
     const [x2, y2] = poly[(i + 1) % poly.length]; return s + x * y2 - x2 * y; }, 0)) / 2;
 
   // ---- module footprint and spacing for the current mount ------------------------
+  // Relaxed placement: for a roof too small for the standard rules (a 5.5 m deep townhouse
+  // has 2.8 m slopes; 0.9 m setback + a 1.6 m module + ridge clearance leaves nothing), the
+  // user may place panels anyway - margins shrink to RELAXED_SETBACK and the slope facing
+  // away from south is allowed too. Output drops and the layout is not checked against fire
+  // code, and the panel says both. Off by default: the standard rules are the real feature.
+  const RELAXED_SETBACK = 0.3;
+  const relaxed = () => document.getElementById("pl-relax").checked;
+
   function dims() {
     const m = spec.mounts[mount()], p = spec.panel;
     const depth = p.length_m * Math.cos(m.tilt * Math.PI / 180);   // plan-view depth of a tilted module
-    return {w: p.width_m, d: depth, setback: m.setback_m,
+    return {w: p.width_m, d: depth, setback: relaxed() ? Math.min(RELAXED_SETBACK, m.setback_m) : m.setback_m,
             colPitch: p.width_m + p.gap_m,
             rowPitch: m.gcr ? p.length_m / m.gcr : depth + p.gap_m};
   }
@@ -74,13 +87,10 @@ const planner = (() => {
     // frame that slope is one side of a horizontal line. The ridge is the midpoint of the
     // roof's width - not the mean of its corners, which an outline with a jog drags off
     // centre - and a module must lie wholly on its slope, not merely be centred there.
-    let slope = null;
-    if (mount() === "roof") {
-      const a = (90 - azimuth()) * Math.PI / 180;
-      slope = {ridge: (minY + maxY) / 2, sign: Math.sign(rot([Math.cos(a), Math.sin(a)], -theta)[1]) || 1};
-    }
-    const fits = (x, y) => {
-      if (slope && slope.sign * (y - slope.ridge) < d / 2) return false;
+    const slope = slopeFrame();
+    // side: +1 = the slope facing nearer south, -1 = the other one (relaxed placement only)
+    const fits = (x, y, side = 1) => {
+      if (slope && side * slope.sign * (y - slope.ridge) < d / 2) return false;
       const cs = [[x - w / 2, y - d / 2], [x + w / 2, y - d / 2], [x + w / 2, y + d / 2], [x - w / 2, y + d / 2]];
       if (!cs.every(c => inside(c, poly) && edgeDist(c, poly) >= setback)) return false;
       // a concave notch can poke between corners: no surface vertex may sit inside the module
@@ -88,15 +98,46 @@ const planner = (() => {
     };
     // Grid offsets are tried with the slope rule already applied, so the alignment chosen
     // is the one that fills the usable slope best, not the whole outline.
-    let best = [];
-    for (const fx of [0, 0.25, 0.5, 0.75]) for (const fy of [0, 0.2, 0.4, 0.6, 0.8]) {
-      const cells = [];
-      for (let y = minY + setback + d / 2 + fy * rowPitch; y <= maxY - setback - d / 2; y += rowPitch)
-        for (let x = minX + setback + w / 2 + fx * colPitch; x <= maxX - setback - w / 2; x += colPitch)
-          if (fits(x, y)) cells.push([x, y]);
-      if (cells.length > best.length) best = cells;
-    }
-    return best.map(c => rot(c, theta));
+    const fill = side => {
+      let best = [];
+      for (const fx of [0, 0.25, 0.5, 0.75]) for (const fy of [0, 0.2, 0.4, 0.6, 0.8]) {
+        const cells = [];
+        for (let y = minY + setback + d / 2 + fy * rowPitch; y <= maxY - setback - d / 2; y += rowPitch)
+          for (let x = minX + setback + w / 2 + fx * colPitch; x <= maxX - setback - w / 2; x += colPitch)
+            if (fits(x, y, side)) cells.push([x, y]);
+        if (cells.length > best.length) best = cells;
+      }
+      return best;
+    };
+    // South-facing cells come first, so a partial count fills the better slope before the other.
+    const cells = slope && relaxed() ? fill(1).concat(fill(-1)) : fill(1);
+    return cells.map(c => rot(c, theta)).filter(c => !occupied(c));
+  }
+
+  // Taken by a panel already on the roof: overlapping an existing module, or centred inside
+  // an array outline from OpenStreetMap.
+  function occupied(c) {
+    const {w, d} = dims();
+    return panels.some(p => {
+      if (!p.existing) return false;
+      const [dx, dy] = rot([p.c[0] - c[0], p.c[1] - c[1]], -theta);
+      return Math.abs(dx) < w - 0.01 && Math.abs(dy) < d - 0.01;
+    }) || obstacles.some(o => inside(c, o));
+  }
+
+  // The ridge of a pitched roof, in the frame rotated by -theta (rows horizontal), and which
+  // side of it faces nearer south. Null for racked mounts, which have no slopes.
+  function slopeFrame() {
+    if (!surface || mount() !== "roof") return null;
+    const ys = surface.pts.map(toXY).map(p => rot(p, -theta)[1]);
+    const a = (90 - azimuth()) * Math.PI / 180;
+    return {ridge: (Math.min(...ys) + Math.max(...ys)) / 2,
+            sign: Math.sign(rot([Math.cos(a), Math.sin(a)], -theta)[1]) || 1};
+  }
+  // A panel on the far slope faces the opposite way, so it is estimated that way: placing it
+  // is allowed, pretending it faces south is not. Applies to dragged panels too.
+  function facesAway(p, slope) {
+    return slope && slope.sign * (rot(p.c, -theta)[1] - slope.ridge) < 0;
   }
 
   // Flush panels follow a pitched roof's longest edge, the way installers lay them; racks on
@@ -122,18 +163,27 @@ const planner = (() => {
   }
 
   // ---- panels on the map -------------------------------------------------------------
-  function addPanel(cxy, checked = false) {
+  function addPanel(cxy, checked = false, existing = false) {
     const lyr = L.polygon(corners(cxy, theta).map(toLL), {renderer, weight: 0.6, color: COLORS.edge,
-      fillColor: COLORS.panel, fillOpacity: 0.92, bubblingMouseEvents: false}).addTo(map);
-    const p = {c: cxy, lyr};
+      fillColor: existing ? COLORS.existing : COLORS.panel, fillOpacity: 0.92, bubblingMouseEvents: false}).addTo(map);
+    const p = {c: cxy, lyr, existing};
     lyr.on("mousedown", e => startDrag(p, e));
     lyr.on("contextmenu", e => { L.DomEvent.preventDefault(e.originalEvent); removePanel(p); });
     panels.push(p);
     if (checked) p.bad = false; else check(p);   // auto-layout cells are valid by construction
     return p;
   }
-  function removePanel(p) { map.removeLayer(p.lyr); panels = panels.filter(q => q !== p); changed(); }
-  function clearPanels() { panels.forEach(p => map.removeLayer(p.lyr)); panels = []; }
+  function removePanel(p) {
+    map.removeLayer(p.lyr); panels = panels.filter(q => q !== p);
+    if (p.existing) { layout = computeLayout(); renderSurface(); }
+    changed();
+  }
+  // New panels only, unless all: Place, Fill and Clear must not wipe what is already installed.
+  function clearPanels(all = false) {
+    panels.filter(p => all || !p.existing).forEach(p => map.removeLayer(p.lyr));
+    panels = all ? [] : panels.filter(p => p.existing);
+  }
+  const newPanels = () => panels.filter(p => !p.existing);
 
   // A dragged module that leaves the surface or overlaps another turns red: still counted
   // (it is a real panel the user placed) but flagged, and the summary says how many.
@@ -155,7 +205,7 @@ const planner = (() => {
   }
   function paint(p, bad) {
     p.bad = bad;
-    p.lyr.setStyle({fillColor: bad ? COLORS.bad : COLORS.panel});
+    p.lyr.setStyle({fillColor: bad ? COLORS.bad : p.existing ? COLORS.existing : COLORS.panel});
   }
 
   function startDrag(p, e) {
@@ -175,6 +225,7 @@ const planner = (() => {
       // all of them is quadratic and stalls on a filled field of thousands.
       check(p);
       panels.filter(q => q.bad && q !== p).forEach(check);
+      if (p.existing && surface) { layout = computeLayout(); renderSurface(); }  // frees/blocks cells
       changed();
     });
   }
@@ -186,16 +237,52 @@ const planner = (() => {
     layout = computeLayout();
     const k = Math.min(n, layout.length, MAX_DRAWN);
     const mid = layout.reduce((s, c) => [s[0] + c[0] / layout.length, s[1] + c[1] / layout.length], [0, 0]);
+    const slope = slopeFrame(), away = c => facesAway({c}, slope) ? 1 : 0;
     const cells = k < layout.length
-      // square rings (Chebyshev distance), so a partial array is a rectangular block, not a disc
-      ? layout.slice().sort((a, b) => Math.max(Math.abs(a[0] - mid[0]), Math.abs(a[1] - mid[1]))
-                                    - Math.max(Math.abs(b[0] - mid[0]), Math.abs(b[1] - mid[1])))
+      // the better slope first (relaxed layouts span both), then square rings (Chebyshev
+      // distance), so a partial array is a rectangular block, not a disc
+      ? layout.slice().sort((a, b) => away(a) - away(b)
+          || Math.max(Math.abs(a[0] - mid[0]), Math.abs(a[1] - mid[1]))
+           - Math.max(Math.abs(b[0] - mid[0]), Math.abs(b[1] - mid[1])))
       : layout;
     cells.slice(0, k).forEach(c => addPanel(c, true));
     if (k && k < layout.length)
       map.fitBounds(L.latLngBounds(panels.map(p => p.lyr.getBounds())), {maxZoom: 21, padding: [80, 80], animate: false});
     changed();
     return k;
+  }
+
+  // ---- panels already on the roof -----------------------------------------------------
+  // `existing` is the searched building's system (index.html): OSM array outlines become
+  // obstacles drawn as they are mapped; a bare size becomes that many grey modules on the
+  // best part of the roof, which is where installers put them - the user drags them to
+  // where they really are. Either way new layouts fill around them.
+  function seedExisting() {
+    if (!existing || !surface) return;
+    if (existing.arrays?.length) {
+      obstacles = existing.arrays.map(ring => ring.map(([lon, lat]) => toXY([lat, lon])));
+      obstacleLayer = L.layerGroup(existing.arrays.map(ring => L.polygon(ring.map(([lon, lat]) => [lat, lon]),
+        {renderer, interactive: false, color: COLORS.existing, weight: 2, fillColor: COLORS.existing,
+         fillOpacity: 0.6}))).addTo(map);
+      setHint("Grey: solar already mapped on this roof in OpenStreetMap. New panels fill around it.");
+    } else if (existing.kw) {
+      const want = Math.ceil(existing.kw * 1000 / spec.panel.watts);
+      const slope = slopeFrame(), away = c => facesAway({c}, slope) ? 1 : 0;
+      const mid = layout.reduce((s, c) => [s[0] + c[0] / layout.length, s[1] + c[1] / layout.length], [0, 0]);
+      const cells = layout.slice().sort((a, b) => away(a) - away(b)
+        || Math.max(Math.abs(a[0] - mid[0]), Math.abs(a[1] - mid[1]))
+         - Math.max(Math.abs(b[0] - mid[0]), Math.abs(b[1] - mid[1])));
+      cells.slice(0, want).forEach(c => addPanel(c, true, true));
+      const placed = Math.min(want, cells.length);
+      setHint(`${placed} grey panel${placed === 1 ? "" : "s"} stand for the ${fmtN(existing.kw, 1)} kW already
+        installed, placed on the best part of the roof - drag them to where they really are.` +
+        (placed < want ? ` Only ${placed} of ${want} fit under the current rules.` : ""));
+    } else return;
+    layout = computeLayout(); renderSurface(); changed();
+  }
+  function clearObstacles() {
+    if (obstacleLayer) map.removeLayer(obstacleLayer);
+    obstacles = []; obstacleLayer = null;
   }
 
   // ---- surfaces: the searched rooftop, or a drawn patch of land -------------------
@@ -210,11 +297,12 @@ const planner = (() => {
 
   function setSurface(pts, kind, label, tag) {
     if (surfaceLayer) map.removeLayer(surfaceLayer);
-    clearPanels();
+    clearPanels(true); clearObstacles();
     origin = [pts.reduce((s, p) => s + p[0], 0) / pts.length, pts.reduce((s, p) => s + p[1], 0) / pts.length];
     const mountKind = kind === "ground" ? "ground" : roofKind(tag, pts);
     surface = {pts, kind, label};
     document.getElementById("pl-mount").value = mountKind;
+    document.getElementById("pl-relax").checked = false;  // each new surface starts on the standard rules
     theta = rowAngle(pts, mountKind);
     // Same canvas as the panels and added before them, so panels draw on top of the outline.
     surfaceLayer = L.polygon(pts, {renderer, interactive: false, color: kind === "roof" ? COLORS.roof : COLORS.land,
@@ -270,20 +358,34 @@ const planner = (() => {
     el("pl-surface").innerHTML = `<div class="pair"><dt>${esc(surface.label)}</dt><dd>${fmtN(m2)} m²</dd></div>
       <div class="pair"><dt>${surface.kind === "roof" ? "Rooftop" : "Open land"}</dt>
       <dd>${fmtN(m2 * 10.7639)} ft²${m2 > 4047 ? ` · ${fmtN(m2 / 4046.86, 1)} acres` : ""}</dd></div>`;
+    const nAway = layout.filter(c => facesAway({c}, slopeFrame())).length;
     el("pl-fit").innerHTML = layout.length
-      ? `<b>Fits up to ${fmtN(layout.length)} panels</b> (${fmtN(kw, kw < 100 ? 1 : 0)} kW)
-         <div class="sub">${{roof: "Flush on the roof slope facing nearer south (the other slope is left bare), 0.9 m from every edge for fire access.",
-             flat: "Flat roof: low racks at 10° facing south, 1.2 m from the edges.",
-             ground: "Racks at 30° facing south, rows spaced so they don't shade each other."}[mount()]}
+      ? `<b>Fits up to ${fmtN(layout.length)} panel${layout.length === 1 ? "" : "s"}</b> (${fmtN(kw, kw < 100 ? 1 : 0)} kW)
+         <div class="sub">${relaxed()
+           ? `Relaxed placement: ${RELAXED_SETBACK} m from the edges${nAway
+               ? `, ${fmtN(nAway)} of them on the slope facing away from south, which makes less`
+               : ""}. Not checked against fire-access setbacks &mdash; an installer may fit fewer.`
+           : {roof: "Flush on the roof slope facing nearer south (the other slope is left bare), 0.9 m from every edge for fire access.",
+              flat: "Flat roof: low racks at 10° facing south, 1.2 m from the edges.",
+              ground: "Racks at 30° facing south, rows spaced so they don't shade each other."}[mount()]}
          ${layout.length > MAX_DRAWN ? ` The map shows at most ${fmtN(MAX_DRAWN)}.` : ""}</div>`
-      : `<b>No full panel fits</b><div class="sub">The surface is smaller than one module plus the edge setback.</div>`;
+      : `<b>No full panel fits</b><div class="sub">The surface is smaller than one module plus the edge
+           setback${relaxed() ? ", even with relaxed margins." : "."}</div>${relaxed() ? "" :
+         `<button type="button" class="btn" style="margin-top:6px" id="pl-anyway">Place anyway (relaxed placement)</button>`}`;
+    el("pl-anyway")?.addEventListener("click", () => {
+      el("pl-relax").checked = true;
+      el("pl-relax").dispatchEvent(new Event("change"));
+      el("pl-count").value = place(layout.length);
+    });
     el("pl-count").max = Math.min(layout.length || MAX_DRAWN, MAX_DRAWN);
   }
 
   function renderCount() {
-    const bad = panels.filter(p => p.bad).length;
-    el("pl-placed").innerHTML = `<b>${fmtN(panels.length)}</b> panel${panels.length === 1 ? "" : "s"} placed
-      (${fmtN(panels.length * spec.panel.watts / 1000, 1)} kW)` +
+    const bad = panels.filter(p => p.bad).length, n = newPanels().length, had = panels.length - n;
+    el("pl-placed").innerHTML = `<b>${fmtN(n)}</b> new panel${n === 1 ? "" : "s"} placed
+      (${fmtN(n * spec.panel.watts / 1000, 1)} kW)` +
+      (had ? `<div class="sub">+ ${fmtN(had)} already installed (grey, ${fmtN(had * spec.panel.watts / 1000, 1)} kW),
+         not counted below.</div>` : "") +
       (bad ? `<div class="sub" style="color:var(--hi)">${bad} shown in red: off the surface or overlapping.</div>` : "");
   }
 
@@ -306,18 +408,25 @@ const planner = (() => {
 
   async function estimate() {
     const out = el("pl-results");
-    if (!panels.length) { out.innerHTML = `<p class="empty">Place panels to see how much electricity they make.</p>`; return; }
+    const fresh = newPanels();
+    if (!fresh.length) { out.innerHTML = `<p class="empty">Place panels to see how much electricity they make.</p>`; return; }
     if (estimateAbort) estimateAbort.abort();
     estimateAbort = new AbortController();
     // Estimate the layout at its own centre, so panels dragged onto open land with no drawn
     // surface still get the sunlight of where they actually are.
-    const ll = panels.map(p => toLL(p.c));
-    const q = new URLSearchParams({
+    const ll = fresh.map(p => toLL(p.c));
+    const where = {
       lat: (ll.reduce((s, p) => s + p[0], 0) / ll.length).toFixed(5),
       lon: (ll.reduce((s, p) => s + p[1], 0) / ll.length).toFixed(5),
-      panels: panels.length, mount: mount(), azimuth: Math.round(azimuth()),
-    });
-    try {
+      mount: mount(),
+    };
+    // Panels on the far slope of a pitched roof face the opposite way and are estimated
+    // separately, then the two halves are added up.
+    const slope = slopeFrame(), az = Math.round(azimuth());
+    const nAway = fresh.filter(p => facesAway(p, slope)).length;
+    const groups = [[fresh.length - nAway, az], [nAway, (az + 180) % 360]].filter(([n]) => n > 0);
+    const one = async ([n, a]) => {
+      const q = new URLSearchParams({...where, panels: n, azimuth: a});
       // ROIService prices the layout (endterm cost layer) and carries the energy figures with
       // it. Without the gateway or ROI running, fall back to energy alone from SolarSiteService.
       const money = new URLSearchParams({...Object.fromEntries(q), price_per_kwh: el("pl-price").value,
@@ -326,6 +435,10 @@ const planner = (() => {
       if (!r || !r.ok) r = await fetch(`../site/estimate?${q}`, {signal: estimateAbort.signal});
       const x = await r.json();
       if (!r.ok) throw new Error(x.detail?.[0]?.msg || x.detail || r.status);
+      return x;
+    };
+    try {
+      const x = combine(await Promise.all(groups.map(one)));
       const usd = v => "$" + fmtN(v);
       const cost = x.annual_savings == null
         ? `<h2>Cost and savings</h2><div class="sub">Unavailable here: open the dashboard through the
@@ -347,7 +460,7 @@ const planner = (() => {
              ["Each kW of panels makes", `${fmtN(x.specific_yield_kwh_kw)} kWh/yr`],
              ["Capacity factor", `${(x.capacity_factor * 100).toFixed(1)}%`],
              ["CO₂ avoided", `${fmtN(x.co2_avoided_kg_year / 1000, 1)} t/yr`],
-             ["Facing", `${Math.round(x.azimuth)}° (${compassName(x.azimuth)}), ${x.tilt}° tilt`]]
+             ["Facing", x.facing || `${Math.round(x.azimuth)}° (${compassName(x.azimuth)}), ${x.tilt}° tilt`]]
             .map(([k, v]) => `<div class="pair"><dt>${k}</dt><dd>${v}</dd></div>`).join("")}
         </dl>
         ${cost}
@@ -361,6 +474,24 @@ const planner = (() => {
     }
   }
   const compassName = a => ["N", "NE", "E", "SE", "S", "SW", "W", "NW"][Math.round(a / 45) % 8];
+
+  // Adds up the estimates of the two slopes. Ratios are recomputed from the sums, never
+  // averaged, so payback and capacity factor stay consistent with the totals shown.
+  function combine(parts) {
+    if (parts.length === 1) return parts[0];
+    const sum = k => parts.some(p => p[k] == null) ? null : parts.reduce((s, p) => s + p[k], 0);
+    const x = {...parts[0]};
+    ["panels", "system_kw", "annual_kwh", "co2_avoided_kg_year", "annual_savings", "gross_cost",
+     "net_cost", "lifetime_net_savings"].forEach(k => { x[k] = sum(k); });
+    x.monthly_kwh = Object.fromEntries(Object.keys(parts[0].monthly_kwh)
+      .map(m => [m, parts.reduce((s, p) => s + p.monthly_kwh[m], 0)]));
+    x.specific_yield_kwh_kw = Math.round(x.annual_kwh / x.system_kw);
+    x.capacity_factor = x.annual_kwh / (x.system_kw * 8760);
+    if (x.annual_savings != null) x.simple_payback_years = Math.round(x.net_cost / x.annual_savings * 10) / 10;
+    x.facing = parts.map(p => `${p.panels} × ${Math.round(p.azimuth)}° ${compassName(p.azimuth)}`).join(" + ")
+      + `, ${parts[0].tilt}° tilt`;
+    return x;
+  }
 
   // One series, so no legend: the heading names it. Columns grow from one baseline with
   // 4px rounded tops; only the peak month is labelled; every column has a hover target.
@@ -408,13 +539,14 @@ const planner = (() => {
       const ring = lastSearch.building.geometry.coordinates[0].map(([lon, lat]) => [lat, lon]);
       setSurface(ring.slice(0, -1), "roof", lastSearch.location.matched_address.split(",")[0],
                  lastSearch.building.properties.building);
+      seedExisting();
     } else {
       document.getElementById("pl-mount").value = "ground";   // no roof: assume open land
       renderSurface(); changed();
     }
   }
   function close() {
-    stopDrawing(); clearPanels();
+    stopDrawing(); clearPanels(true); clearObstacles();
     armed = false; el("pl-tile").classList.remove("armed");
     if (surfaceLayer) map.removeLayer(surfaceLayer);
     surface = surfaceLayer = null; layout = []; origin = null;
@@ -429,7 +561,9 @@ const planner = (() => {
   // first one sets the local frame, and the map zooms in: a 1 m panel is a speck below z20.
   function dropAt(ll) {
     if (!origin) { origin = [ll.lat, ll.lng]; loadPotential(); }
-    addPanel(toXY([ll.lat, ll.lng]));
+    const isExisting = el("pl-ex-mode").checked;
+    addPanel(toXY([ll.lat, ll.lng]), false, isExisting);
+    if (isExisting && surface) { layout = computeLayout(); renderSurface(); }
     if (!surface && map.getZoom() < 20) map.setView(ll, 20, {animate: false});
     changed();
   }
@@ -471,11 +605,18 @@ const planner = (() => {
     setHint(k < n ? `Only ${fmtN(k)} fit on this surface; placed them all.` : "");
   });
   el("pl-clear").addEventListener("click", () => { clearPanels(); changed(); });
+  el("pl-relax").addEventListener("change", () => {
+    if (!surface) return;
+    layout = computeLayout(); renderSurface();
+    const n = newPanels().length; if (n) place(n);
+    changed();
+  });
   el("pl-mount").addEventListener("change", () => {
     if (surface) {
       theta = rowAngle(surface.pts, mount());
+      panels.filter(p => p.existing).forEach(p => p.lyr.setLatLngs(corners(p.c, theta).map(toLL)));
       layout = computeLayout(); renderSurface();
-      const n = panels.length; if (n) place(n);
+      const n = newPanels().length; if (n) place(n);
     }
     loadPotentialIfAny(); changed();
   });
